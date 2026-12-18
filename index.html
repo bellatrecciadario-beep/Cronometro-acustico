@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<title>Cronometro Sonoro</title>
+<meta name="claude:search" content="Cronometro a microfono per smartphone. Il primo rumore sopra soglia avvia il conteggio in millisecondi, il secondo lo ferma. Si impostano soglia di intensità e ritardo anti-rimbalzo. Simile a un timer sonoro da gara o da tiro.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f1115">
+<style>
+:root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);
+--bg:#f4f5f7;--card:#fff;--text:#14171c;--muted:#6a7280;--accent:#d6336c;--ok:#2f9e44;--run:#e8590c;--track:#dde1e7}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0f1115;--card:#1a1d24;--text:#eef0f3;--muted:#98a1b0;--accent:#f06595;--ok:#51cf66;--run:#ff922b;--track:#2c313b}}
+:root[data-theme="dark"]{--bg:#0f1115;--card:#1a1d24;--text:#eef0f3;--muted:#98a1b0;--accent:#f06595;--ok:#51cf66;--run:#ff922b;--track:#2c313b}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;min-height:100vh;display:flex;justify-content:center}
+main{width:100%;max-width:480px;padding:16px;display:flex;flex-direction:column;gap:14px}
+h1{font-size:1.1rem;margin:4px 0 0;text-align:center;letter-spacing:.04em}
+.card{background:var(--card);border-radius:16px;padding:16px}
+#time{font-variant-numeric:tabular-nums;font-size:3.4rem;font-weight:700;text-align:center;line-height:1.1}
+#time small{font-size:1.2rem;color:var(--muted);font-weight:500}
+#state{text-align:center;color:var(--muted);margin-top:6px;font-weight:600}
+#state.armed{color:var(--ok)}#state.running{color:var(--run)}#state.stopped{color:var(--accent)}
+.meter{position:relative;height:22px;background:var(--track);border-radius:11px;overflow:hidden;margin-top:6px}
+#bar{position:absolute;inset:0 auto 0 0;width:0;background:var(--ok)}
+#thr{position:absolute;top:0;bottom:0;width:3px;background:var(--accent)}
+label{display:flex;justify-content:space-between;font-weight:600;margin-top:12px}
+label span{color:var(--accent);font-variant-numeric:tabular-nums}
+input[type=range]{width:100%;accent-color:var(--accent);margin:6px 0 0}
+.hint{color:var(--muted);font-size:.8rem;margin:2px 0 0}
+.row{display:flex;gap:10px}
+button{flex:1;border:0;border-radius:14px;padding:16px;font-size:1.05rem;font-weight:700;color:#fff;background:var(--accent)}
+button.sec{background:var(--track);color:var(--text)}
+button:active{opacity:.8}
+#msg{color:var(--muted);font-size:.85rem;text-align:center;min-height:1.2em}
+</style>
+</head>
+<body>
+<main>
+  <h1>⏱ CRONOMETRO SONORO</h1>
+  <div class="card">
+    <div id="time">0<small>.</small>000<small> s</small></div>
+    <div id="state">Premi “Arma” per iniziare</div>
+  </div>
+  <div class="row">
+    <button id="arm">Arma</button>
+    <button id="reset" class="sec">Azzera</button>
+  </div>
+  <div id="msg"></div>
+  <div class="card">
+    <div>Livello microfono</div>
+    <div class="meter"><div id="bar"></div><div id="thr"></div></div>
+    <label>Soglia intensità <span id="thrV"></span></label>
+    <input id="thrR" type="range" min="1" max="100" step="1">
+    <p class="hint">Linea rossa: il rumore deve superarla per avviare/fermare. Alzala se l’ambiente è rumoroso.</p>
+    <label>Ritardo anti-rimbalzo <span id="lagV"></span></label>
+    <input id="lagR" type="range" min="0" max="5000" step="10">
+    <p class="hint">Dopo l’avvio, i rumori entro questo tempo vengono ignorati (echi, doppi colpi).</p>
+  </div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+let S={thr:40,lag:300};
+try{Object.assign(S,JSON.parse(localStorage.getItem('cs-settings')||'{}'))}catch(e){}
+const save=()=>{try{localStorage.setItem('cs-settings',JSON.stringify(S))}catch(e){}};
+$('thrR').value=S.thr;$('lagR').value=S.lag;
+function ui(){$('thrV').textContent=S.thr+'%';$('lagV').textContent=S.lag+' ms';$('thr').style.left=`calc(${S.thr}% - 1px)`}
+ui();
+$('thrR').oninput=e=>{S.thr=+e.target.value;ui();save()};
+$('lagR').oninput=e=>{S.lag=+e.target.value;ui();save()};
+
+let ctx,analyser,stream,buf,state='idle',t0=0,wake=null;
+const fmt=ms=>{const s=Math.floor(ms/1000),m=ms%1000;return `${s}<small>.</small>${String(Math.floor(m)).padStart(3,'0')}<small> s</small>`};
+function setState(s,txt){state=s;const el=$('state');el.className=s==='armed'?'armed':s==='running'?'running':s==='stopped'?'stopped':'';el.textContent=txt}
+
+async function arm(){
+  $('msg').textContent='';
+  if(!stream){
+    try{
+      stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:1}});
+    }catch(e){$('msg').textContent='Microfono non disponibile o permesso negato: '+(e.message||e.name);return}
+    ctx=new (window.AudioContext||window.webkitAudioContext)({latencyHint:'interactive'});
+    const src=ctx.createMediaStreamSource(stream);
+    analyser=ctx.createAnalyser();analyser.fftSize=512;analyser.smoothingTimeConstant=0;
+    src.connect(analyser);buf=new Float32Array(analyser.fftSize);
+    loop();
+  }
+  if(ctx.state==='suspended')await ctx.resume();
+  try{wake=await navigator.wakeLock.request('screen')}catch(e){}
+  $('time').innerHTML=fmt(0);
+  setState('armed','In ascolto… il primo rumore avvia il conteggio');
+  $('arm').textContent='Riarma';
+}
+
+function loop(){
+  analyser.getFloatTimeDomainData(buf);
+  let p=0;for(let i=0;i<buf.length;i++){const a=Math.abs(buf[i]);if(a>p)p=a}
+  const lvl=Math.min(100,p*100*1.0);
+  const now=performance.now();
+  $('bar').style.width=lvl+'%';
+  $('bar').style.background=lvl>=S.thr?'var(--accent)':'var(--ok)';
+  if(state==='armed'&&lvl>=S.thr){
+    t0=now;setState('running','Conteggio in corso…');
+  }else if(state==='running'){
+    const el=now-t0;
+    $('time').innerHTML=fmt(el);
+    if(el>=S.lag&&lvl>=S.thr){
+      $('time').innerHTML=fmt(el);
+      setState('stopped','Fermato: '+el.toFixed(0)+' ms');
+      if(wake){wake.release().catch(()=>{});wake=null}
+      if(navigator.vibrate)navigator.vibrate(60);
+    }
+  }
+  requestAnimationFrame(loop);
+}
+
+$('arm').onclick=arm;
+$('reset').onclick=()=>{
+  $('time').innerHTML=fmt(0);
+  if(stream)setState('armed','In ascolto… il primo rumore avvia il conteggio');
+  else setState('idle','Premi “Arma” per iniziare');
+};
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&state!=='idle'&&!wake){navigator.wakeLock&&navigator.wakeLock.request('screen').then(w=>wake=w).catch(()=>{})}});
+
+// Manifest generato a runtime (installabile come PWA)
+try{
+  const ic=n=>{const c=document.createElement('canvas');c.width=c.height=n;const g=c.getContext('2d');
+    g.fillStyle='#0f1115';g.fillRect(0,0,n,n);g.strokeStyle='#f06595';g.lineWidth=n*.07;
+    g.beginPath();g.arc(n/2,n/2*1.06,n*.3,0,7);g.stroke();
+    g.beginPath();g.moveTo(n/2,n/2*1.06);g.lineTo(n/2,n*.36);g.stroke();
+    g.fillStyle='#f06595';g.fillRect(n*.43,n*.12,n*.14,n*.07);return c.toDataURL('image/png')};
+  const m={name:'Cronometro Sonoro',short_name:'Cronometro',display:'standalone',orientation:'portrait',
+    background_color:'#0f1115',theme_color:'#0f1115',start_url:location.href,
+    icons:[{src:ic(192),sizes:'192x192',type:'image/png',purpose:'any'},{src:ic(512),sizes:'512x512',type:'image/png',purpose:'any'}]};
+  const l=document.createElement('link');l.rel='manifest';
+  l.href=URL.createObjectURL(new Blob([JSON.stringify(m)],{type:'application/manifest+json'}));
+  document.head.appendChild(l);
+}catch(e){}
+</script>
+</body>
+</html>
